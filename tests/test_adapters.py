@@ -211,12 +211,16 @@ def test_external_failure_reports_exit_and_stderr():
 def test_text_lines_group_per_bubble_or_by_proximity():
     def line(name, x1, y1, x2, y2):
         return {"name": name, "box": [x1, y1, x2, y2]}
-    lines = [line("b1", 100, 100, 200, 120), line("b2", 100, 300, 180, 320),  # far apart, same bubble
+    lines = [line("b1", 100, 100, 200, 120), line("b3", 105, 124, 195, 144),  # stacked, same bubble
+             # Same bubble, far below: joined bubbles are detected as one bubble with lettering
+             # in each part, and each part is its own block of text.
+             line("b2", 100, 300, 180, 320),
              line("n1", 500, 100, 600, 120), line("n2", 505, 125, 590, 145),  # stacked caption lines
              line("far", 500, 600, 600, 620), line("edge", 205, 100, 260, 120)]  # beside bubble 0, outside it
-    bubble = {"b1": 0, "b2": 0}
+    bubble = {"b1": 0, "b2": 0, "b3": 0}
     groups = adapters.group_text_lines(lines, lambda item: bubble.get(item["name"]))
-    assert sorted(sorted(item["name"] for item in group) for group in groups) == [["b1", "b2"], ["edge"], ["far"], ["n1", "n2"]]
+    assert sorted(sorted(item["name"] for item in group) for group in groups) == [
+        ["b1", "b3"], ["b2"], ["edge"], ["far"], ["n1", "n2"]]
 
 
 def test_text_line_detector_keeps_bubble_dialogue_that_koharu_calls_sfx(tmp_path):

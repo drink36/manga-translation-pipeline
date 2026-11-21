@@ -16,9 +16,9 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .config import STAGES, digest
-from .geometry import area, associate, checked_box, covered_fraction, denormalize, intersection, normalize, overlap, padded, polygon
+from .geometry import area, associate, checked_box, covered_fraction, denormalize, intersection, normalize, overlap, padded, polygon, vertical_blocks
 from .storage import Store, natural_key, read_json, write_json
-from .vlm import VLMError
+from .vlm import VLMError, VLMResponseError
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIOUS = {"detect": "prepare", "audit": "detect", "ocr": "audit", "reconcile": "ocr", "translate": "reconcile", "render": "translate", "qa": "render"}
@@ -50,6 +50,12 @@ def normalized_text(text: str) -> str:
 def readings_agree(readings: list[str]) -> bool:
     """At least two independent, nonempty readings that match apart from whitespace."""
     return len(readings) >= 2 and all(r.strip() for r in readings) and len({normalized_text(r) for r in readings}) == 1
+
+
+# Share of a bubble's height: text regions in one bubble with a larger empty gap between
+# them stay separate. On a 98-page chapter such gaps were 17% or more; fragments of one
+# block sit a few percent apart.
+BUBBLE_BLOCK_GAP = 0.10
 
 
 def _merge_context(running: dict, reply: dict) -> dict:
@@ -236,12 +242,21 @@ class Pipeline:
             inputs["artifacts"][str(context_path)] = self.store.hash(context_path)
         fingerprint = self.store.fingerprint(stage, inputs)
         path = self.store.path(page_id, stage)
-        if self.store.cached(path, fingerprint, force):
+        saved = self.store.cached(path, fingerprint, force)
+        # A result saved after an unusable model reply is asked again in every new run.
+        if saved and not saved.get("model_failures", {}).get(stage):
             print(f"  {page_id}: cached", flush=True)
             return
         page.pop("_meta", None)
         method = getattr(self, f"stage_{stage}")
         page = method(page)
+        failures = {name: errors for name, errors in page.get("model_failures", {}).items() if name != stage}
+        if page.get("_failed_replies"):
+            failures[stage] = page["_failed_replies"]
+        page.pop("_failed_replies", None)
+        page.pop("model_failures", None)
+        if failures:
+            page["model_failures"] = failures
         self.store.save(path, page, fingerprint, stage, inputs)
         print(f"  {page_id}: saved ({len(page['regions'])} regions)", flush=True)
 
@@ -310,7 +325,7 @@ class Pipeline:
         scan_payload = {"page_id": page["page_id"], "known_regions": [], "attempt": 0}
         if self.demo:
             scan_payload["demo_regions"] = [{"bbox": normalize(page["fixture"]["text_bbox"], *image.size), "kind": "text", "reason": "synthetic fixture"}]
-        result = self.vlm.ask("coverage", scan_payload, [image])
+        result = self._scan(page, scan_payload, image)
         detector_regions = list(page["regions"])
         scan_boxes = [denormalize(p["bbox"], *image.size) for p in result["regions"]]
         detector_only = [r for r in detector_regions if covered_fraction(r["bbox"], scan_boxes) < cfg.get("match_overlap", 0.6)]
@@ -333,7 +348,7 @@ class Pipeline:
                 for col in range(cols):
                     box = padded([col * image.width / cols, row * image.height / rows, (col + 1) * image.width / cols, (row + 1) * image.height / rows], image.width, image.height, cfg.get("tile_overlap_pixels", 32))
                     crop = image.crop(box)
-                    scan = self.vlm.ask("coverage", {"page_id": page["page_id"], "known_regions": [], "attempt": attempt + 1}, [crop])
+                    scan = self._scan(page, {"page_id": page["page_id"], "known_regions": [], "attempt": attempt + 1}, crop)
                     scans.append({"source": "qwen", "attempt": attempt + 1, "tile_bbox": box, "result": scan})
                     added.extend(self._add_proposals(page, scan["regions"], crop.size, box[:2]))
                     tile_boxes = [denormalize(p["bbox"], *crop.size, box[:2]) for p in scan["regions"]]
@@ -394,13 +409,37 @@ class Pipeline:
                     Image.fromarray(global_mask.astype("uint8") * 255).save(mask_path)
                     region["mask_path"] = str(mask_path)
 
+    # One reply the model cannot get right, after its retries, must not stop a chapter: each
+    # request below falls back to "nothing confirmed" and the page or region goes to review.
+    # Only VLMResponseError is caught; an unreachable server still stops the run.
+
+    @staticmethod
+    def _note_failure(page, error):
+        """Remember the unusable reply on the page, so the next run asks again."""
+        page.setdefault("_failed_replies", []).append(str(error))
+
+    def _scan(self, page, payload, image):
+        try:
+            return self.vlm.ask("coverage", payload, [image])
+        except VLMResponseError as error:
+            # An unusable scan confirms nothing: the page is rescanned in tiles and flagged.
+            self._note_failure(page, error)
+            return {"regions": [], "uncertain": True, "failed": str(error)}
+
     def _group_bubble_text(self, page):
         groups = {}
         for region in page["regions"]:
             if region["kind"] == "text" and region.get("bubble_id"):
                 groups.setdefault(region["bubble_id"], []).append(region)
         removed = set()
+        # Text far apart in one bubble is separate text (joined bubbles count as one bubble):
+        # only regions without a tall empty gap between them are merged.
+        blocks = []
         for members in groups.values():
+            box = members[0].get("bubble_bbox")
+            limit = BUBBLE_BLOCK_GAP * (box[3] - box[1]) if box else float("inf")
+            blocks.extend([members[i] for i in group] for group in vertical_blocks([r["bbox"] for r in members], limit))
+        for members in blocks:
             if len(members) < 2:
                 continue
             representative = members[0]
@@ -477,38 +516,46 @@ class Pipeline:
             values = list(candidates.values())
             agreement = readings_agree(values)
             crop = image.crop(region["crop_bbox"])
-            if policy == "always" or not agreement:
-                response = self.vlm.ask("ocr", {"region_id": region["region_id"], "language": region["language"]}, [crop])
-                candidates["qwen_blind"] = response["text"]
-                region["ocr_candidates"]["qwen_blind"] = {"text": response["text"], "model_id": self.cfg["vlm"]["model"], "independent_input": True, "uncertain": response["uncertain"], "reason": response["reason"]}
-                # The blind read is itself an independent reading. On a single-reader
-                # route (en/auto/mixed) it is the second reading that can confirm the first.
-                agreement = not response["uncertain"] and readings_agree([*values, response["text"]])
-            if agreement:
-                region["original_text"] = values[0]
-                region["ocr_decision"] = "independent_transcriptions_agree"
-            else:
-                budget = self.cfg.get("retries", {}).get("ocr_retries", 1)
-                response = None
-                attempts = []
-                for attempt in range(budget + 1):
-                    # Re-crop from original pixels, never generative super-resolution.
-                    box = padded(region["bbox"], *image.size, pixels=8 + attempt * 12)
-                    retry_crop = image.crop(box)
-                    surrounding = image.crop(padded(region["bbox"], *image.size, pixels=96))
-                    if attempt:
-                        reread = self.vlm.ask("ocr", {"region_id": region["region_id"], "language": region["language"]}, [retry_crop])
-                        candidates[f"qwen_retry_{attempt}"] = reread["text"]
-                    response = self.vlm.ask("reconcile", {"region_id": region["region_id"], "language": region["language"], "candidates": candidates}, [retry_crop, surrounding])
-                    attempts.append(response)
-                    if not response["uncertain"] and response["text"].strip():
-                        break
-                region["original_text"] = response["text"]
-                region["ocr_review"] = attempts
-                region["ocr_decision"] = "vlm_arbitrated"
-                # Arbitration is not independent verification; keep configurable review gate.
-                if response["uncertain"] or self.cfg.get("review", {}).get("flag_arbitrated_ocr", True):
-                    flag(region, "ocr_disagreement_" + ("unresolved" if response["uncertain"] else "arbitrated"))
+            try:
+                if policy == "always" or not agreement:
+                    response = self.vlm.ask("ocr", {"region_id": region["region_id"], "language": region["language"]}, [crop])
+                    candidates["qwen_blind"] = response["text"]
+                    region["ocr_candidates"]["qwen_blind"] = {"text": response["text"], "model_id": self.cfg["vlm"]["model"], "independent_input": True, "uncertain": response["uncertain"], "reason": response["reason"]}
+                    # The blind read is itself an independent reading. On a single-reader
+                    # route (en/auto/mixed) it is the second reading that can confirm the first.
+                    agreement = not response["uncertain"] and readings_agree([*values, response["text"]])
+                if agreement:
+                    region["original_text"] = values[0]
+                    region["ocr_decision"] = "independent_transcriptions_agree"
+                else:
+                    budget = self.cfg.get("retries", {}).get("ocr_retries", 1)
+                    response = None
+                    attempts = []
+                    for attempt in range(budget + 1):
+                        # Re-crop from original pixels, never generative super-resolution.
+                        box = padded(region["bbox"], *image.size, pixels=8 + attempt * 12)
+                        retry_crop = image.crop(box)
+                        surrounding = image.crop(padded(region["bbox"], *image.size, pixels=96))
+                        if attempt:
+                            reread = self.vlm.ask("ocr", {"region_id": region["region_id"], "language": region["language"]}, [retry_crop])
+                            candidates[f"qwen_retry_{attempt}"] = reread["text"]
+                        response = self.vlm.ask("reconcile", {"region_id": region["region_id"], "language": region["language"], "candidates": candidates}, [retry_crop, surrounding])
+                        attempts.append(response)
+                        if not response["uncertain"] and response["text"].strip():
+                            break
+                    region["original_text"] = response["text"]
+                    region["ocr_review"] = attempts
+                    region["ocr_decision"] = "vlm_arbitrated"
+                    # Arbitration is not independent verification; keep configurable review gate.
+                    if response["uncertain"] or self.cfg.get("review", {}).get("flag_arbitrated_ocr", True):
+                        flag(region, "ocr_disagreement_" + ("unresolved" if response["uncertain"] else "arbitrated"))
+            except VLMResponseError as error:
+                # No usable reading from the model: keep the reader's text, unconfirmed.
+                region["original_text"] = values[0] if values else ""
+                region["ocr_decision"] = "model_reply_rejected"
+                region["ocr_error"] = str(error)
+                self._note_failure(page, error)
+                flag(region, "ocr_disagreement_unresolved")
             if not region["original_text"].strip():
                 flag(region, "empty_transcription")
         active = [r for r in page["regions"] if r.get("status") != "preserved"]
@@ -518,6 +565,8 @@ class Pipeline:
             except VLMError as error:
                 # Ordering is advisory: keep the geometric order and send the page to review.
                 order = {"region_ids": [r["region_id"] for r in active], "uncertain": True, "reason": f"Kept geometric order: {error}"}
+                if isinstance(error, VLMResponseError):
+                    self._note_failure(page, error)
             if sorted(order["region_ids"]) != sorted(r["region_id"] for r in active):
                 raise ValueError("Reading order must contain every region ID exactly once")
             for i, region_id in enumerate(order["region_ids"]):
@@ -534,7 +583,9 @@ class Pipeline:
         inputs = {"artifacts": {str(self.store.path(p["page_id"], "reconcile")): self.store.hash(self.store.path(p["page_id"], "reconcile")) for p in pages}}
         fingerprint = self.store.fingerprint("context", inputs)
         path = self.store.root / "context.json"
-        if self.store.cached(path, fingerprint, force):
+        saved = self.store.cached(path, fingerprint, force)
+        # As for pages: a chunk whose reply was unusable is asked again in every new run.
+        if saved and not any("failed" in chunk for chunk in saved.get("chunks", [])):
             print("  chapter: cached", flush=True)
             return
         size = self.cfg.get("context", {}).get("pages_per_chunk", 3)
@@ -544,7 +595,12 @@ class Pipeline:
         chunks = []
         for start in range(0, len(pages), size):
             chunk = [{"page_id": p["page_id"], "regions": [{"region_id": r["region_id"], "original_text": r["original_text"], "uncertainty": r["uncertainty"]} for r in p["regions"] if r.get("status") != "preserved"]} for p in pages[start:start + size]]
-            reply = self.vlm.ask("context", {"pages": chunk, "previous_context": context})
+            try:
+                reply = self.vlm.ask("context", {"pages": chunk, "previous_context": context})
+            except VLMResponseError as error:
+                # These pages add nothing to the summary or glossary; the chapter goes on.
+                chunks.append({"failed": str(error), "pages": [p["page_id"] for p in chunk]})
+                continue
             # Bound future prompts; full chunk outputs remain in the artifact.
             chunks.append(copy.deepcopy(reply))
             context = _merge_context(context, reply)
@@ -576,7 +632,18 @@ class Pipeline:
             if not pending:
                 break
             payload_regions = [{"region_id": r["region_id"], "original_text": r["original_text"], "uncertainty": r["uncertainty"], **({"demo_translation": r["demo_translation"]} if self.demo else {})} for r in pending]
-            response = self.vlm.ask("translate", {"page_id": page["page_id"], "regions": payload_regions, "context": context, "prior_issues": prior_issues}, [image])
+            try:
+                response = self.vlm.ask("translate", {"page_id": page["page_id"], "regions": payload_regions, "context": context, "prior_issues": prior_issues}, [image])
+            except VLMResponseError as error:
+                # No usable translation this round: what was pending stays for review, and a
+                # region that already has an earlier attempt keeps it.
+                for region in pending:
+                    region.setdefault("translation", {"text": "", "status": "needs_review", "issues": [], "attempt": attempt})
+                    region["translation"]["status"] = "needs_review"
+                    region["translation"]["issues"].append("translation_request_failed")
+                history.append({"attempt": attempt, "failed": str(error)})
+                self._note_failure(page, error)
+                break
             translations = {r["region_id"]: r for r in response["translations"]}
             if len(translations) != len(response["translations"]) or set(translations) != {r["region_id"] for r in pending}:
                 raise ValueError("Translation must contain each requested region exactly once")
@@ -585,7 +652,12 @@ class Pipeline:
                 item = translations[region["region_id"]]
                 region["translation"] = {"text": item["text"], "status": "needs_review" if item["uncertain"] else "auto_passed", "issues": [item["reason"]] if item["uncertain"] else [], "attempt": attempt}
                 verification_regions.append({"region_id": region["region_id"], "original_text": region["original_text"], "translation": item["text"]})
-            verdict = self.vlm.ask("verify", {"page_id": page["page_id"], "regions": verification_regions, "context": context}, [image])
+            try:
+                verdict = self.vlm.ask("verify", {"page_id": page["page_id"], "regions": verification_regions, "context": context}, [image])
+            except VLMResponseError as error:
+                # An unusable check confirms nothing: every pending translation counts as failed.
+                verdict = {"checks": [{"region_id": r["region_id"], "passed": False, "issues": []} for r in pending], "failed": str(error)}
+                self._note_failure(page, error)
             checks = {r["region_id"]: r for r in verdict["checks"]}
             if len(checks) != len(verdict["checks"]) or set(checks) != {r["region_id"] for r in pending}:
                 raise ValueError("Verification must check each requested region exactly once")
@@ -630,7 +702,15 @@ class Pipeline:
             rendered = Image.open(page["render"]["output_path"]).convert("RGB")
             rendered_regions = {r["region_id"]: r for r in page["render"].get("regions", [])}
             regions = [{"region_id": r["region_id"], "bbox": normalize(r["bbox"], *original.size), "translation": r.get("translation", {}).get("text", ""), "sfx_policy": render_cfg.get("sfx_policy", "preserve"), "status": r.get("status"), "render_result": rendered_regions.get(r["region_id"], {}), "render_intent": "preserve_sfx" if r.get("status") == "preserved" else "translate_or_flag_if_skipped"} for r in page["regions"]]
-            verdict = self.vlm.ask("visual_qa", {"page_id": page["page_id"], "regions": regions, "deterministic_issues": page["render"]["issues"]}, [original, rendered])
+            try:
+                verdict = self.vlm.ask("visual_qa", {"page_id": page["page_id"], "regions": regions, "deterministic_issues": page["render"]["issues"]}, [original, rendered])
+            except VLMResponseError as error:
+                # The page was rendered but could not be checked: leave it for review.
+                page["visual_qa"]["status"] = "needs_review"
+                page["visual_qa"]["attempts"].append({"passed": False, "issues": [], "failed": str(error)})
+                page["issues"].append("visual_qa_not_checked")
+                self._note_failure(page, error)
+                break
             valid_ids = {"page", *[r["region_id"] for r in page["regions"]]}
             if any(issue["region_id"] not in valid_ids for issue in verdict["issues"]):
                 raise ValueError("Visual QA referenced an unknown region ID")

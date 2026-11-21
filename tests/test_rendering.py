@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
-from manga_pipeline.rendering import _morph, export_cbz, render_page
+from manga_pipeline.rendering import _morph, _reflow, _wrap, export_cbz, render_page
 
 
 def make_page(tmp_path, background="white"):
@@ -43,7 +43,9 @@ def test_plain_fill_preserves_source_and_only_changes_erasure_or_type_area(tmp_p
     assert Path(page["source_path"]).read_bytes() == before
     rendered = image_array(report["output_path"])
     original = image_array(page["source_path"])
-    assert np.all(rendered[50:60, 50:60] == 255)
+    # The solid glyph block is gone. New text is drawn on the same spot, so it is not blank.
+    assert np.all(original[50:66, 50:66] == 0)
+    assert (rendered[50:66, 50:66] < 128).mean() < 0.5
     assert np.array_equal(rendered[:10], original[:10])
     assert np.array_equal(image_array(report["original_path"]), original)
 
@@ -141,6 +143,66 @@ def test_bubble_mask_constrains_text_not_only_bounding_box(tmp_path):
     assert report["status"] == "auto_passed", report
     changed = np.any(image_array(report["output_path"]) != image_array(page["source_path"]), axis=2)
     assert not np.any(changed & (np.array(bubble) == 0))
+
+
+def test_text_is_placed_where_the_original_lettering_was(tmp_path):
+    # Seen on a real chapter: text was centred on the bubble's bounding box, which a tail or
+    # a second lobe pulls away from the lettering. 123 of 461 regions sat over 20 px too low.
+    page = make_page(tmp_path)  # lettering centred at (70, 58), bubble box centred at (120, 70)
+    report = render_page(page, tmp_path / "out", config())
+    assert report["status"] == "auto_passed", report
+    left, top, right, bottom = report["regions"][0]["text_bbox"]
+    assert abs((left + right) / 2 - 70.5) <= 5 and abs((top + bottom) / 2 - 58) <= 5
+    assert report["regions"][0]["placement"] == "lettering"
+
+
+def test_text_falls_back_to_the_bubble_centre_when_the_lettering_spot_is_too_tight(tmp_path):
+    page = make_page(tmp_path)
+    bubble = Image.new("L", (240, 140))
+    ImageDraw.Draw(bubble).ellipse((15, 15, 225, 125), fill=255)
+    bubble_path = tmp_path / "bubble.png"
+    bubble.save(bubble_path)
+    page["regions"][0]["bubble_mask_path"] = str(bubble_path)
+    # Lettering hugging the bubble's left edge: text placed there would have to be tiny.
+    with Image.open(page["source_path"]) as source:
+        moved = source.copy()
+    draw = ImageDraw.Draw(moved)
+    draw.rectangle((45, 45, 96, 71), fill="white")
+    draw.rectangle((27, 64, 39, 76), fill="black")
+    moved.save(page["source_path"])
+    page["regions"][0]["bbox"] = [22, 60, 44, 80]
+    page["regions"][0]["translation"]["text"] = "A longer line that needs the middle"
+    report = render_page(page, tmp_path / "out", config())
+    assert report["status"] == "auto_passed", report
+    assert report["regions"][0]["placement"] == "bubble"
+    changed = np.any(image_array(report["output_path"]) != image_array(page["source_path"]), axis=2)
+    assert not np.any(changed & (np.array(bubble) == 0))
+
+
+class FixedWidthFont:
+    """Every character is 10 px wide, so wrapping can be tested without a CJK font file."""
+
+    def getlength(self, text):
+        return 10 * len(text)
+
+
+def test_line_breaks_copied_from_the_source_lettering_are_dropped():
+    # Seen on a real chapter: the model mirrored the narrow English lines, so half of all
+    # translations arrived cut into two- to four-character lines.
+    assert _reflow("我昨天\n去了\n圖書館，\n借了\n三本書。") == "我昨天去了圖書館，借了三本書。"
+    # Separate sentences keep their break; Latin words keep a space between them.
+    assert _reflow("第一句。\n第二句！") == "第一句。\n第二句！"
+    assert _reflow("Example\nName") == "Example Name"
+
+
+def test_wrapping_never_starts_a_line_with_closing_punctuation():
+    lines = _wrap("一二三，四五六。", FixedWidthFont(), 30)
+    assert lines == ["一二三，", "四五六。"]
+
+
+def test_wrapping_does_not_leave_one_character_on_the_last_line():
+    assert _wrap("一二三四五六七", FixedWidthFont(), 30) == ["一二三", "四五", "六七"]
+    assert _wrap("一二三四五六七。", FixedWidthFont(), 30) == ["一二三", "四五", "六七。"]
 
 
 def test_missing_cjk_font_keeps_original(tmp_path):

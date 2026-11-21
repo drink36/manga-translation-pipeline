@@ -82,3 +82,39 @@ def test_renderer_code_change_keeps_translation_fingerprint(tmp_path, monkeypatc
         assert store.fingerprint("render", {}) != before["render"] and store.fingerprint("qa", {}) != before["qa"]
     finally:
         storage.code_hashes.cache_clear()  # later tests must not see the fake hash
+
+
+def test_a_chapter_name_and_a_port_give_each_run_its_own_folders_and_server(tmp_path):
+    # Several chapters can then be translated at the same time without sharing input,
+    # output, review edits, or a server port (two jobs can land on one node).
+    from manga_pipeline.cli import load_run_config
+    from manga_pipeline.demo import create_demo
+    config_path = create_demo(tmp_path / "demo")
+    base = load_config(config_path)
+    (Path(base["input"]) / "ch02").mkdir()
+    cfg = load_run_config(config_path, chapter="ch02", port=23456)
+    assert cfg["input"] == str(Path(base["input"]) / "ch02")
+    assert cfg["output"] == str(Path(base["output"]).parent / "ch02")
+    assert cfg["server"]["port"] == 23456
+    assert cfg["vlm"]["endpoint"] == "http://127.0.0.1:23456/v1"
+    # Without them nothing changes.
+    plain = load_run_config(config_path)
+    assert (plain["input"], plain["output"]) == (base["input"], base["output"])
+    for name in ("../ch02", "a/b", ".hidden", ""):
+        if name:
+            with pytest.raises(ValueError, match="chapter"):
+                load_run_config(config_path, chapter=name)
+    with pytest.raises(ValueError, match="No chapter folder"):
+        load_run_config(config_path, chapter="missing")
+
+
+def test_chapter_and_port_come_from_the_environment_for_batch_jobs(tmp_path, monkeypatch):
+    from manga_pipeline.cli import load_run_config
+    from manga_pipeline.demo import create_demo
+    config_path = create_demo(tmp_path / "demo")
+    base = load_config(config_path)
+    (Path(base["input"]) / "ch03").mkdir()
+    monkeypatch.setenv("MANGA_CHAPTER", "ch03")
+    monkeypatch.setenv("MANGA_PORT", "24680")
+    cfg = load_run_config(config_path)
+    assert cfg["input"].endswith("/input/ch03") and cfg["server"]["port"] == 24680

@@ -70,6 +70,19 @@ def padded(box, width, height, pixels=12):
     return checked_box([box[0] - pixels, box[1] - pixels, box[2] + pixels, box[3] + pixels], width, height)
 
 
+def vertical_blocks(boxes, limit: float) -> list[list[int]]:
+    """Indices of ``boxes`` grouped top to bottom; an empty vertical gap above ``limit`` starts a new group."""
+    groups: list[list[int]] = []
+    bottom = None
+    for index in sorted(range(len(boxes)), key=lambda i: boxes[i][1]):
+        if bottom is None or boxes[index][1] - bottom > limit:
+            groups.append([])
+            bottom = boxes[index][3]
+        groups[-1].append(index)
+        bottom = max(bottom, boxes[index][3])
+    return groups
+
+
 def associate(regions: list[dict], layouts: list[dict], direction="rtl") -> list[dict]:
     """Associate by containment; keep separate source regions to avoid merging speakers."""
     for region in regions:

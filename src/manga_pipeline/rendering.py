@@ -149,18 +149,54 @@ def _font(cfg: dict, text: str, size: int) -> ImageFont.ImageFont:
         return ImageFont.load_default()
 
 
+# Punctuation that may not start a line, and brackets that may not end one.
+_CLOSERS = "，。！？、；：…—～）」』】》〉”’,.!?;:)]}"
+_OPENERS = "（「『【《〈“‘([{"
+_SENTENCE_END = "。！？!?….～"
+
+
+def _reflow(text: str) -> str:
+    """Drop line breaks copied from the source lettering; keep those that follow a finished sentence.
+
+    The model tends to mirror the narrow source lines, which cuts a sentence into two- to
+    four-character lines. Wrapping to the bubble's width is the renderer's job.
+    """
+    out = ""
+    for piece in (part.strip() for part in text.split("\n")):
+        if not piece:
+            continue
+        if not out:
+            out = piece
+        elif out.rstrip("」』）)”’")[-1:] in _SENTENCE_END:
+            out += "\n" + piece
+        else:
+            latin = out[-1].isascii() and out[-1].isalnum() and piece[0].isascii() and piece[0].isalnum()
+            out += (" " if latin else "") + piece
+    return out
+
+
 def _wrap(text: str, font: ImageFont.ImageFont, width: int) -> list[str]:
     lines: list[str] = []
     for paragraph in text.split("\n"):
+        first = len(lines)
         current = ""
         tokens = re.findall(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*|[ \t]+|[^\s]", paragraph)
         for token in tokens:
             if font.getlength(current + token) <= width:
                 current += token
                 continue
+            # Closing punctuation never starts a line: it hangs on the line it follows.
+            if current.strip() and token in _CLOSERS:
+                current += token
+                continue
             if current.strip():
-                lines.append(current.rstrip())
-                current = ""
+                # An opening bracket never ends a line: it moves down with what it opens.
+                carry = ""
+                while current and current[-1] in _OPENERS:
+                    carry, current = current[-1] + carry, current[:-1]
+                if current.strip():
+                    lines.append(current.rstrip())
+                current = carry
             token = token.lstrip()
             for char in token:
                 if current and font.getlength(current + char) > width:
@@ -168,11 +204,23 @@ def _wrap(text: str, font: ImageFont.ImageFont, width: int) -> list[str]:
                     current = ""
                 current += char
         lines.append(current.rstrip())
+        # No single character alone on the last line: bring one down from the line above.
+        if len(lines) - first >= 2:
+            above, last = lines[-2], lines[-1]
+            if (len(last.strip(_CLOSERS)) <= 1 and len(above) >= 3
+                    and above[-1] not in _CLOSERS + _OPENERS and not above[-1].isascii()):
+                lines[-2], lines[-1] = above[:-1], above[-1] + last
     return lines
 
 
+# Text goes where the original lettering was. Centring on the bubble's box instead has to
+# buy this much more font size to win (lettering that hugged an edge, for example).
+# ponytail: one fixed ratio; make it a render setting if chapters need different trade-offs.
+CENTRE_MUST_BEAT = 1.25
+
+
 def _fit_text(text: str, size: tuple[int, int], box: tuple[int, int, int, int],
-              allowed: np.ndarray, cfg: dict) -> tuple[Image.Image, dict]:
+              allowed: np.ndarray, cfg: dict, anchor: tuple[float, float] | None = None) -> tuple[Image.Image, dict]:
     padding = max(0, int(cfg.get("padding", 5)))
     usable_width = box[2] - box[0] - 2 * padding
     usable_height = box[3] - box[1] - 2 * padding
@@ -182,7 +230,9 @@ def _fit_text(text: str, size: tuple[int, int], box: tuple[int, int, int, int],
     maximum = max(minimum, int(cfg.get("font_size_max", FONT_SIZE_MAX)))
     spacing = max(1.0, float(cfg.get("line_spacing", 1.15)))
     safe_area = _morph(allowed, padding, dilate=False)
-    for font_size in range(maximum, minimum - 1, -1):
+
+    def attempt(font_size: int, point: tuple[float, float] | None):
+        """Typeset at one size, centred on ``point`` (or on the box); None if ink leaves the safe area."""
         font = _font(cfg, text, font_size)
         # Draw on a canvas around the box (ink beyond it still counts as overflow).
         grow = 2 * font_size
@@ -193,25 +243,44 @@ def _fit_text(text: str, size: tuple[int, int], box: tuple[int, int, int, int],
             lines = _wrap(text, font, max(1, int(usable_width * fraction)))
             dimensions = [font.getbbox(line or " ") for line in lines]
             heights = [max(1, bounds[3] - bounds[1]) for bounds in dimensions]
+            widths = [bounds[2] - bounds[0] for bounds in dimensions]
             line_height = max(heights + [font_size])
             gap = round(line_height * (spacing - 1))
             total_height = sum(heights) + gap * (len(lines) - 1)
             if total_height > usable_height:
                 continue
+            if point is None:
+                top = box[1] + (box[3] - box[1] - total_height) // 2
+                lefts = [box[0] + (box[2] - box[0] - width) // 2 for width in widths]
+            else:
+                # Centred on the lettering, moved only as far as needed to stay inside the box.
+                widest = max(widths)
+                centre_x = min(max(point[0], box[0] + padding + widest / 2), box[2] - padding - widest / 2)
+                top = round(min(max(point[1] - total_height / 2, box[1] + padding), box[3] - padding - total_height))
+                lefts = [round(centre_x - width / 2) for width in widths]
             local = Image.new("RGBA", (canvas[2] - canvas[0], canvas[3] - canvas[1]))
             draw = ImageDraw.Draw(local)
-            y = box[1] + (box[3] - box[1] - total_height) // 2 - canvas[1]
-            for line, bounds, height in zip(lines, dimensions, heights):
-                text_width = bounds[2] - bounds[0]
-                x = box[0] + (box[2] - box[0] - text_width) // 2 - canvas[0]
-                draw.text((x - bounds[0], y - bounds[1]), line, font=font, fill=(0, 0, 0, 255))
+            y = top - canvas[1]
+            for line, bounds, height, left in zip(lines, dimensions, heights, lefts):
+                draw.text((left - canvas[0] - bounds[0], y - bounds[1]), line, font=font, fill=(0, 0, 0, 255))
                 y += height + gap
             ink = np.asarray(local.getchannel("A")) > 0
             if ink.any() and not np.any(ink & ~safe):
                 overlay = Image.new("RGBA", size)
                 overlay.paste(local, canvas[:2])
-                return overlay, {"font_size": font_size, "lines": lines,
-                                 "text_bbox": list(overlay.getbbox()), "overflow_pixels": 0}
+                return overlay, {"font_size": font_size, "lines": lines, "text_bbox": list(overlay.getbbox()),
+                                 "overflow_pixels": 0, "placement": "bubble" if point is None else "lettering"}
+        return None
+
+    sizes = range(maximum, minimum - 1, -1)
+    anchored = next(filter(None, (attempt(font_size, anchor) for font_size in sizes)), None) if anchor else None
+    floor = minimum if anchored is None else math.floor(anchored[1]["font_size"] * CENTRE_MUST_BEAT) + 1
+    for font_size in range(maximum, floor - 1, -1):
+        centred = attempt(font_size, None)
+        if centred:
+            return centred
+    if anchored:
+        return anchored
     raise ValueError("Translation does not fit the permitted text area at the minimum font size.")
 
 
@@ -417,7 +486,7 @@ def render_page(page: dict, output_dir: Path, cfg: dict) -> dict:
             fail(record, "coordinate_mismatch", "Stored page dimensions differ from the source image.")
             continue
         translation = region.get("translation") or {}
-        text = str(translation.get("text") or "").strip()
+        text = _reflow(str(translation.get("text") or ""))
         if not text:
             fail(record, "missing_translation", "No translated text; original lettering retained.")
             continue
@@ -463,7 +532,8 @@ def render_page(page: dict, output_dir: Path, cfg: dict) -> dict:
             fail(record, "invalid_geometry", str(error))
             continue
         try:
-            overlay, metrics = _fit_text(text, original.size, fit_box, allowed, cfg)
+            lettering = ((text_box[0] + text_box[2]) / 2, (text_box[1] + text_box[3]) / 2)
+            overlay, metrics = _fit_text(text, original.size, fit_box, allowed, cfg, lettering)
         except (OSError, ValueError) as error:
             code = "font_error" if isinstance(error, (FontError, OSError)) else "text_overflow"
             fail(record, code, str(error))

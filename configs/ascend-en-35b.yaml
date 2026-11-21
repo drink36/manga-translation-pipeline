@@ -1,0 +1,12 @@
+# English pages on Ascend with Qwen3.6-35B-A3B instead of Qwen3.8-27B: 35B parameters,
+# about 3B active per token (mixture of experts), so it should generate much faster.
+# Not measured yet, for speed or for quality. The 4-bit AWQ checkpoint is 25 GB; the
+# official FP8 one (37.5 GB) does not fit a 40 GB A100.
+# Results go under output/qwen36/ so the same chapter can be run on both models:
+#   MANGA_CONFIG=configs/ascend-en-35b.yaml MANGA_CHAPTER=ch46 sbatch scripts/ascend-en.sh
+extends: ascend-en.yaml
+output: ../output/qwen36/chapter
+
+vlm:
+  model: cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit
+  revision: f1e8415c4f29508fe281da4e256df26573213bfd

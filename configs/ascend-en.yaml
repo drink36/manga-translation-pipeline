@@ -17,6 +17,11 @@ server:
   # tokens/s against ~110 generated at 4 slots), so 4096 may cap 8 slots. Not measured yet.
   max_num_batched_tokens: 8192
 
+vlm:
+  # Extra tries for a request whose reply is unusable (bad JSON, inconsistent fields), before
+  # that page or region is flagged for review. Not part of the result fingerprint.
+  request_retries: 2
+
 context:
   # The one Qwen stage that runs a single request at a time. 3 pages per chunk meant 33
   # requests (about 4.5 min) on a 98-page chapter; 10 is not measured yet.

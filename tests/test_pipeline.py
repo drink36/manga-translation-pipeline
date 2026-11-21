@@ -16,6 +16,7 @@ from manga_pipeline.config import load_config
 from manga_pipeline.demo import DemoVLM, create_demo
 from manga_pipeline.geometry import associate, normalize
 from manga_pipeline.pipeline import Pipeline
+from manga_pipeline.vlm import VLMError, VLMResponseError
 from manga_pipeline.storage import file_hash, write_json
 
 
@@ -255,6 +256,22 @@ def test_bubble_text_is_grouped_even_when_coverage_audit_is_disabled(subject):
     members = {member["region_id"] for member in result["regions"][0]["member_regions"]}
     assert members == {"p0001_r0001", "p0001_r0003"}
     assert "coverage_not_checked" in result["issues"]
+
+
+def test_text_blocks_far_apart_in_one_bubble_are_not_merged(subject):
+    # Seen on a real chapter: two joined bubbles count as one bubble. Merged into one region,
+    # their text was typeset at the join, where nothing fits, and the dialogue stayed untranslated.
+    pipeline, page = subject
+    pipeline.cfg["audit"]["enabled"] = False
+    bubble = pipeline._region({"bbox": [10, 10, 150, 110], "kind": "bubble"}, page, 2)
+    below = pipeline._region({"bbox": [80, 95, 130, 108], "kind": "text"}, page, 3)  # 25 px under the first
+    page["layouts"] = [bubble]
+    page["regions"] = associate([page["regions"][0], below], [bubble], "rtl")
+    assert {region["bubble_id"] for region in page["regions"]} == {bubble["region_id"]}
+    pipeline._vlm = ScriptedVLM(lambda *_: (_ for _ in ()).throw(AssertionError("A disabled audit must not call the VLM")))
+    result = pipeline.stage_audit(page)
+    assert [region["region_id"] for region in result["regions"]] == ["p0001_r0001", "p0001_r0003"]
+    assert not any("member_regions" in region for region in result["regions"])
 
 
 def test_qa_rerender_does_not_mutate_render_stage_artifact(subject):
@@ -551,3 +568,122 @@ def test_context_accumulates_the_glossary_across_chunks(tmp_path):
     assert [c["name"] for c in context["characters"]] == ["Takeda"]
     # The second chunk is shown what the first one found.
     assert pipeline._vlm.calls[1][1]["previous_context"]["glossary"][0]["source"] == "TAKEDA"
+
+
+# One reply the model cannot get right (after its retries) must not stop the chapter. Seen
+# with Qwen3.6-35B-A3B: a box with no area, then a "pass" with a remark, each ended a job.
+# The affected page or region is flagged for review and the run goes on.
+
+def _rejecting(tasks, respond=None):
+    def handler(task, payload):
+        if task in tasks:
+            raise VLMResponseError(f"{task} failed after 2 attempt(s): unusable reply")
+        return respond(task, payload)
+    return ScriptedVLM(handler)
+
+
+def _one_region_order(task, payload):
+    assert task == "reading_order", task
+    return {"region_ids": ["p0001_r0001"], "uncertain": False, "reason": "single region"}
+
+
+def test_unusable_coverage_scan_flags_the_page(subject):
+    pipeline, page = subject
+    pipeline._vlm = _rejecting({"coverage"})
+    result = pipeline.stage_audit(page)
+    assert result["coverage"]["status"] == "needs_review"
+    assert [region["region_id"] for region in result["regions"]] == ["p0001_r0001"]
+
+
+def test_unusable_reading_keeps_the_reader_text_and_flags_the_region(subject):
+    pipeline, page = subject
+    page["regions"][0]["ocr_candidates"] = {"paddle_english": {"text": "WAIT!"}}
+    pipeline._vlm = _rejecting({"ocr", "reconcile"}, _one_region_order)
+    region = pipeline.stage_reconcile(page)["regions"][0]
+    assert region["original_text"] == "WAIT!"
+    assert region["status"] == "needs_review" and "ocr_disagreement_unresolved" in region["uncertainty"]
+
+
+@pytest.mark.parametrize("failing", ["translate", "verify"])
+def test_unusable_translation_or_check_flags_the_regions(subject, failing):
+    pipeline, page = subject
+
+    def respond(task, payload):
+        if task == "translate":
+            return {"translations": [{"region_id": "p0001_r0001", "text": "貓", "uncertain": False, "reason": ""}]}
+        return {"checks": [{"region_id": "p0001_r0001", "passed": True, "issues": []}]}
+
+    pipeline._vlm = _rejecting({failing}, respond)
+    with patch.object(pipeline, "read_context", return_value={}):
+        translation = pipeline.stage_translate(page)["regions"][0]["translation"]
+    assert translation["status"] == "needs_review" and translation["issues"]
+    assert translation["text"] == ("" if failing == "translate" else "貓")
+
+
+def test_unusable_visual_check_leaves_the_page_for_review(subject):
+    pipeline, page = subject
+    page["render"] = {"output_path": page["source_path"], "issues": []}
+    pipeline._vlm = _rejecting({"visual_qa"})
+    result = pipeline.stage_qa(page)
+    assert result["visual_qa"]["status"] == "needs_review"
+    assert "visual_qa_not_checked" in result["issues"]
+
+
+def test_unusable_context_chunk_is_skipped(tmp_path):
+    config_path = create_demo(tmp_path / "demo")
+    Pipeline(load_config(config_path)).run()
+    cfg = _edit_demo_config(config_path, lambda value: value.setdefault("context", {}).update(pages_per_chunk=1))
+    pipeline = Pipeline(cfg)
+    good = {"summary": "second", "characters": [],
+            "glossary": [{"source": "YUKITO", "target": "幸人", "status": "tentative", "evidence": []}]}
+    replies = iter([VLMResponseError("context failed after 2 attempt(s): unusable reply"), good])
+
+    def respond(task, payload):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    pipeline._vlm = ScriptedVLM(respond)
+    pipeline.context(force=True)
+    assert [entry["source"] for entry in pipeline.read_context()["glossary"]] == ["YUKITO"]
+
+
+def test_a_page_flagged_for_an_unusable_reply_is_asked_again_on_the_next_run(tmp_path):
+    config_path = create_demo(tmp_path / "demo")
+    cfg = load_config(config_path)
+    demo = DemoVLM()
+    first = Pipeline(cfg)
+    first._vlm = _rejecting({"visual_qa"}, lambda task, payload: demo.ask(task, payload))
+    first.run()
+    saved = Path(cfg["output"]) / "pages" / "p0001" / "qa.json"
+    page = json.loads(saved.read_text())
+    assert page["visual_qa"]["status"] == "needs_review" and page["model_failures"]["qa"]
+
+    calls = []
+    original_ask = DemoVLM.ask
+
+    def recording_ask(self, task, payload, images=None):
+        calls.append(task)
+        return original_ask(self, task, payload, images)
+
+    with patch.object(DemoVLM, "ask", recording_ask):
+        Pipeline(load_config(config_path)).run()
+    assert set(calls) == {"visual_qa"}  # only the step that failed is asked again
+    page = json.loads(saved.read_text())
+    assert page["visual_qa"]["status"] == "auto_passed" and "model_failures" not in page
+    # With a usable answer saved, there is nothing left to retry.
+    with patch.object(DemoVLM, "ask", side_effect=AssertionError("Nothing should be asked again")):
+        Pipeline(load_config(config_path)).run()
+
+
+def test_a_dead_server_still_stops_the_run(subject):
+    # Flagging every page because the server went away would save useless results.
+    pipeline, page = subject
+
+    def unreachable(task, payload):
+        raise VLMError("coverage failed after 2 attempt(s): VLM request failed (URLError)")
+
+    pipeline._vlm = ScriptedVLM(unreachable)
+    with pytest.raises(VLMError):
+        pipeline.stage_audit(page)

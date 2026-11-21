@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=manga-translate
+#SBATCH --job-name=debug_bash
 #SBATCH --cluster=ascend
-#SBATCH --partition=nextgen
+#SBATCH --partition=nextgen,debug-nextgen
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=1
@@ -18,6 +18,11 @@ MANGA_ROOT="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &
 cd "$MANGA_ROOT"
 MANGA_CONFIG="${MANGA_CONFIG:-configs/ascend.yaml}"
 MANGA_STAGE="${MANGA_STAGE:-all}"
+# MANGA_CHAPTER=name reads input/name and writes output/name, so several chapters can run
+# at once. Two jobs can share a node, so each job's Qwen server gets its own port.
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+  export MANGA_PORT="${MANGA_PORT:-$((20000 + SLURM_JOB_ID % 20000))}"
+fi
 MANGA_PYTHON="${MANGA_PYTHON:-$MANGA_ROOT/.venv-models/bin/python}"
 MANGA_SERVER_PYTHON="${MANGA_SERVER_PYTHON:-$MANGA_ROOT/.venv-vllm/bin/python}"
 export PYTHONUNBUFFERED=1
@@ -44,8 +49,8 @@ case "$MANGA_STAGE" in
       server_pid=$!
       "$MANGA_PYTHON" - "$MANGA_CONFIG" "$server_pid" "$server_log" <<'PY'
 import json, os, sys, time, urllib.error, urllib.request
-from manga_pipeline.config import load_config
-config = load_config(sys.argv[1])
+from manga_pipeline.cli import load_run_config
+config = load_run_config(sys.argv[1])
 pid = int(sys.argv[2])
 url = config['vlm']['endpoint'].rstrip('/') + '/models'
 deadline = time.monotonic() + 900

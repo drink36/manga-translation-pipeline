@@ -126,15 +126,24 @@ class VLMTests(unittest.TestCase):
 
     def test_verification_checks_every_region_and_consistent_status(self):
         payload = {"regions": [{"region_id": "r1"}]}
-        for checks in ([], [{"region_id": "r1", "passed": True, "issues": ["negation omitted"]}],
-                       [{"region_id": "r1", "passed": False, "issues": []}]):
-            with self.subTest(checks=checks), \
-                 patch("urllib.request.urlopen", return_value=response({"checks": checks})), \
-                 self.assertRaises(VLMError):
-                self.client().ask("verify", payload)
+        with patch("urllib.request.urlopen", return_value=response({"checks": []})), self.assertRaises(VLMError):
+            self.client().ask("verify", payload)
+
+    def test_a_pass_that_comes_with_issues_counts_as_a_fail(self):
+        # Seen with Qwen3.6-35B-A3B: one check in 499 said "passed" and attached a remark, on
+        # both attempts, and that aborted the chapter. A mismatch is never read as a pass.
+        payload = {"regions": [{"region_id": "r1"}]}
+        value = {"checks": [{"region_id": "r1", "passed": True, "issues": ["source looks truncated"]}]}
+        with patch("urllib.request.urlopen", return_value=response(value)):
+            check = self.client().ask("verify", payload)["checks"][0]
+        self.assertEqual((check["passed"], check["issues"]), (False, ["source looks truncated"]))
+        # A fail without a stated reason stays a fail.
+        value = {"checks": [{"region_id": "r1", "passed": False, "issues": []}]}
+        with patch("urllib.request.urlopen", return_value=response(value)):
+            self.assertFalse(self.client().ask("verify", payload)["checks"][0]["passed"])
 
     def test_normalized_coverage_coordinates_are_checked(self):
-        for bbox in ([0, 0, 1001, 900], [20, 0, 10, 50], [False, 0, 10, 20]):
+        for bbox in ([0, 0, 1001, 900], [False, 0, 10, 20]):
             value = {"regions": [{"bbox": bbox, "kind": "text", "reason": "visible"}], "uncertain": False}
             with self.subTest(bbox=bbox), patch("urllib.request.urlopen", return_value=response(value)), \
                  self.assertRaises(VLMError):
@@ -143,10 +152,23 @@ class VLMTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=response(value)):
             self.assertEqual(self.client().ask("coverage", {"known_regions": []}), value)
 
+    def test_coverage_box_without_area_is_dropped_and_the_scan_marked_uncertain(self):
+        # Seen with Qwen3.6-35B-A3B: two of eight boxes in one reply had their bottom edge
+        # above the top, on both attempts, and that single page aborted the whole chapter.
+        good = {"bbox": [100, 100, 300, 200], "kind": "text", "reason": "visible"}
+        bad = {"bbox": [67, 818, 247, 101], "kind": "text", "reason": "caption box"}
+        value = {"regions": [good, bad], "uncertain": False}
+        with patch("urllib.request.urlopen", return_value=response(value)):
+            result = self.client().ask("coverage", {"known_regions": []})
+        self.assertEqual(result["regions"], [good])
+        self.assertTrue(result["uncertain"])
+
     def test_visual_qa_cannot_pass_with_issues(self):
         value = {"passed": True, "issues": [{"region_id": "r1", "category": "mask", "reason": "residual text"}]}
-        with patch("urllib.request.urlopen", return_value=response(value)), self.assertRaises(VLMError):
-            self.client().ask("visual_qa", {"regions": [{"region_id": "r1"}]})
+        with patch("urllib.request.urlopen", return_value=response(value)):
+            result = self.client().ask("visual_qa", {"regions": [{"region_id": "r1"}]})
+        self.assertFalse(result["passed"])
+        self.assertEqual(len(result["issues"]), 1)
 
     def test_context_cannot_invent_glossary_evidence(self):
         value = {"summary": "A character enters.", "characters": [], "glossary": [

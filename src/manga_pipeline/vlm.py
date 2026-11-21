@@ -130,6 +130,7 @@ def _validate_result(task: str, result: dict[str, Any], payload: dict[str, Any])
     if task == "coverage":
         _require(result.get("regions"), list, "regions")
         _require(result.get("uncertain"), bool, "uncertain")
+        usable = []
         for region in result["regions"]:
             _require(region, dict, "region")
             bbox = region.get("bbox")
@@ -137,11 +138,17 @@ def _validate_result(task: str, result: dict[str, Any], payload: dict[str, Any])
                 raise VLMResponseError("Coverage bbox needs four normalized coordinates")
             if any(type(n) not in {int, float} or not math.isfinite(n) or not 0 <= n <= 1000 for n in bbox):
                 raise VLMResponseError("Coverage bbox coordinates must be finite and within 0..1000")
-            if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
-                raise VLMResponseError("Coverage bbox has no positive area")
             if region.get("kind") not in {"text", "sfx"}:
                 raise VLMResponseError("Coverage region kind must be text or sfx")
             _require(region.get("reason"), str, "region.reason")
+            if bbox[0] < bbox[2] and bbox[1] < bbox[3]:
+                usable.append(region)
+        if len(usable) != len(result["regions"]):
+            # A box without area locates nothing (a model slip, such as a height written as
+            # the bottom edge). One of them must not discard the other boxes or abort the
+            # chapter: drop it and mark the scan uncertain, which rescans and flags the page.
+            result["regions"] = usable
+            result["uncertain"] = True
     elif task in {"ocr", "reconcile"}:
         _text_result(result, task)
     elif task == "reading_order":
@@ -212,8 +219,9 @@ def _validate_result(task: str, result: dict[str, Any], payload: dict[str, Any])
                     _require(issue, str, "check issue")
                     if not issue.strip():
                         raise VLMResponseError("Verification issues cannot be empty strings")
-                if item["passed"] != (len(item["issues"]) == 0):
-                    raise VLMResponseError("Verification passed must agree with issues")
+                # "Passed" with a remark attached is a model slip, not a reason to abort the
+                # chapter. A mismatch is never read as a pass: the region fails and is retried.
+                item["passed"] = item["passed"] and not item["issues"]
         _check_ids(actual, _source_ids(payload), key)
     elif task == "visual_qa":
         _require(result.get("issues"), list, "issues")
@@ -228,8 +236,8 @@ def _validate_result(task: str, result: dict[str, Any], payload: dict[str, Any])
             _require(issue.get("reason"), str, "visual QA reason")
             if not issue["reason"].strip():
                 raise VLMResponseError("Visual QA issues need a reason")
-        if result["passed"] != (len(result["issues"]) == 0):
-            raise VLMResponseError("Visual QA passed must agree with issues")
+        # As for verification: a page that "passed" with issues listed did not pass.
+        result["passed"] = result["passed"] and not result["issues"]
     return result
 
 
@@ -356,4 +364,7 @@ class VLMClient:
                 last_error = VLMError(f"VLM request failed ({type(exc).__name__})")
             except VLMResponseError as exc:
                 last_error = exc
-        raise VLMError(f"{task} failed after {self.retries + 1} attempt(s): {last_error}") from last_error
+        # A reply the model could not get right stays a VLMResponseError, so the pipeline can
+        # flag that page and go on; an unreachable server is a plain VLMError and stops the run.
+        kind = VLMResponseError if isinstance(last_error, VLMResponseError) else VLMError
+        raise kind(f"{task} failed after {self.retries + 1} attempt(s): {last_error}") from last_error

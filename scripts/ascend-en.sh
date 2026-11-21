@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=manga-en
+#SBATCH --job-name=debug_bash
 #SBATCH --cluster=ascend
-#SBATCH --partition=nextgen
+#SBATCH --partition=nextgen,debug-nextgen
 #SBATCH --account=PAS2836
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -13,6 +13,8 @@
 
 # English chapter on the A100, all stages, with the environments on scratch:
 #   cd ~/manga-translation-pipeline && sbatch scripts/ascend-en.sh
+# Several chapters at once: put each in input/<name>/ and submit one job per chapter,
+#   MANGA_CHAPTER=ch02 sbatch scripts/ascend-en.sh      (results in output/ch02/)
 # Time: a 98-page chapter measured 37 min plus about 5 for the server to load, around
 # 23 s per page. For a longer chapter: sbatch scripts/ascend-en.sh --time=02:00:00
 # Slurm reads #SBATCH lines only from the submitted file, so they are repeated here;

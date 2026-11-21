@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -12,6 +13,36 @@ import sys
 from pathlib import Path
 
 from .config import STAGES, load_config
+
+
+def load_run_config(path, chapter: str | None = None, port: int | None = None) -> dict:
+    """Load a config, optionally pointed at one chapter's folders and its own server port.
+
+    With a chapter name the run reads ``<input>/<chapter>``, writes ``<output folder>/<chapter>``
+    and keeps its review edits in ``<review folder>/<chapter>/overrides.json``, so several
+    chapters can be translated at the same time. Batch jobs pass both through the environment
+    (MANGA_CHAPTER, MANGA_PORT); two jobs on one node need different ports.
+    """
+    cfg = load_config(path)
+    chapter = os.environ.get("MANGA_CHAPTER") if chapter is None else chapter
+    port = port or int(os.environ.get("MANGA_PORT") or 0)
+    if chapter:
+        # The name becomes a path: keep it to one plain folder name.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", chapter):
+            raise ValueError("The chapter name must be a plain folder name (letters, digits, '.', '_', '-').")
+        source = Path(cfg["input"]) / chapter
+        if not source.is_dir():
+            raise ValueError(f"No chapter folder: {source}")
+        cfg["input"] = str(source)
+        cfg["output"] = str(Path(cfg["output"]).parent / chapter)
+        overrides = cfg.get("review", {}).get("overrides_path")
+        if overrides:
+            cfg["review"]["overrides_path"] = str(Path(overrides).parent / chapter / "overrides.json")
+    if port:
+        server = cfg.setdefault("server", {})
+        server["port"] = port
+        cfg.setdefault("vlm", {})["endpoint"] = f"http://{server.get('host', '127.0.0.1')}:{port}/v1"
+    return cfg
 
 
 def server_command(cfg):
@@ -37,6 +68,8 @@ def main(argv=None):
     for name in ("plan", "doctor", "run", "serve"):
         p = commands.add_parser(name)
         p.add_argument("--config", required=True, help="Machine config, e.g. configs/ascend.yaml or configs/windows.yaml")
+        p.add_argument("--chapter", help="Folder name under the config's input; results go to a folder of the same name (default: $MANGA_CHAPTER)")
+        p.add_argument("--port", type=int, help="Port of this run's Qwen server (default: $MANGA_PORT, else the config's)")
         if name == "run":
             p.add_argument("--stage", choices=("all", *STAGES), default="all")
             p.add_argument("--force", action="store_true", help="Recompute requested stage, preserving original input files")
@@ -53,7 +86,7 @@ def main(argv=None):
             Pipeline(load_config(config_path)).run()
             print("Synthetic demo only: no OCR/translation model was run.")
             return 0
-        cfg = load_config(args.config)
+        cfg = load_run_config(args.config, args.chapter, args.port)
         if not cfg.get("vlm", {}).get("model"):
             raise ValueError(f"{args.config} sets no vlm.model. configs/pipeline.yaml is the shared base; "
                              "use a machine config such as configs/ascend.yaml or configs/windows.yaml.")

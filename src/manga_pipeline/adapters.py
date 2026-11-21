@@ -17,6 +17,8 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from .geometry import vertical_blocks
+
 KOHARU_MODEL = "mayocream/koharu-layout-rfdetr-seg-2xl-1152"
 KOHARU_REVISION = "aed55fdb8ca953c6bec33cf6ed6dd52a9b72bfa2"
 PADDLE_MODEL = "jzhang533/PaddleOCR-VL-For-Manga"
@@ -407,8 +409,11 @@ class CommandDetector:
         pass
 
 
+BLOCK_GAP_LINES = 2.5  # empty gap, in line heights, that separates two blocks of lettering in a bubble
+
+
 def group_text_lines(lines: list[dict], bubble_of) -> list[list[dict]]:
-    """Group OCR lines into text blocks: one block per bubble; outside bubbles, by proximity.
+    """Group OCR lines into text blocks: per bubble, split at tall gaps; outside bubbles, by proximity.
 
     ``lines`` carry a ``box`` [x1, y1, x2, y2]; ``bubble_of(line)`` returns a bubble index or None.
     """
@@ -421,11 +426,22 @@ def group_text_lines(lines: list[dict], bubble_of) -> list[list[dict]]:
         return i
 
     bubbles = [bubble_of(line) for line in lines]
+    # Joined bubbles are detected as one bubble with lettering in each part: a tall empty gap
+    # between lines starts a new block. Measured on a 98-page chapter: lines of one block
+    # touch, and separate blocks sat 84 px or more apart (several line heights).
+    # ponytail: vertical gaps only; side-by-side parts of a joined bubble stay one block.
+    block = {}
+    for bubble in {b for b in bubbles if b is not None}:
+        members = [i for i, b in enumerate(bubbles) if b == bubble]
+        boxes = [lines[i]["box"] for i in members]
+        heights = sorted(box[3] - box[1] for box in boxes)
+        for part, group in enumerate(vertical_blocks(boxes, BLOCK_GAP_LINES * heights[len(heights) // 2])):
+            block.update({members[k]: (bubble, part) for k in group})
     for i, a in enumerate(lines):
         for j in range(i + 1, len(lines)):
             b = lines[j]
             if bubbles[i] is not None or bubbles[j] is not None:
-                close = bubbles[i] == bubbles[j]
+                close = block.get(i) == block.get(j)
             else:
                 height = min(a["box"][3] - a["box"][1], b["box"][3] - b["box"][1])
                 vertical_gap = max(a["box"][1], b["box"][1]) - min(a["box"][3], b["box"][3])
