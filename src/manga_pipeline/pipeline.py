@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
@@ -29,6 +30,17 @@ def is_page_name(name: str) -> bool:
     parts = PurePosixPath(name.replace("\\", "/")).parts
     return (bool(parts) and not name.endswith("/") and PurePosixPath(parts[-1]).suffix.lower() in IMAGE_SUFFIXES
             and not any(part.startswith(".") or part == "__MACOSX" for part in parts))
+
+
+def duration(seconds: float) -> str:
+    """Elapsed time for the run log: '8.3s', '4m 05s', '1h 02m'."""
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, secs = divmod(int(round(seconds)), 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02}m"
 
 
 def flag(region: dict, reason: str):
@@ -135,9 +147,11 @@ class Pipeline:
         self.store.forget_verified()  # Files may have changed since a previous run.
         try:
             for current in stages:
-                print(f"[{current}] mode={'SCRIPTED DEMO' if self.demo else 'real'}", flush=True)
+                started = time.monotonic()
+                print(f"[{current}] mode={'SCRIPTED DEMO' if self.demo else 'real'} started {time.strftime('%H:%M:%S')}", flush=True)
                 if current in ("reconcile", "translate", "render", "qa") and self.overrides:
                     self.validate_overrides()
+                summary = ""
                 if current == "prepare":
                     self.prepare(force)
                 elif current == "context":
@@ -145,9 +159,11 @@ class Pipeline:
                 elif current == "export":
                     self.export()
                 else:
-                    self.page_stages(current, force)
+                    counts = self.page_stages(current, force)
+                    summary = f" ({sum(counts.values())} pages: {counts['saved']} run, {counts['cached']} cached)"
                 # Do not keep OCR/layout networks resident between stages.
                 self.close()
+                print(f"[{current}] done in {duration(time.monotonic() - started)}{summary}", flush=True)
         finally:
             self.close()
 
@@ -212,25 +228,30 @@ class Pipeline:
             self.store.save(artifact, page, fingerprint, "prepare", inputs)
         write_json(self.store.root / "manifest.json", {"schema_version": 1, "input": self.cfg["input"], "page_ids": page_ids, "mode": "demo" if self.demo else "real"})
 
-    def page_stages(self, stage, force=False):
+    def page_stages(self, stage, force=False) -> dict[str, int]:
+        """Run a page stage over the chapter; returns how many pages were saved vs cached."""
         page_ids = self.page_ids()
+        counts = {"saved": 0, "cached": 0}
         workers = min(len(page_ids), int(self.cfg.get("server", {}).get("max_num_seqs", 1))) if stage in CONCURRENT_STAGES else 1
         if workers <= 1:
             for page_id in page_ids:
-                self.page_stage(stage, page_id, force)
-            return
+                counts[self.page_stage(stage, page_id, force)] += 1
+            return counts
         self.vlm  # create the shared client before worker threads start
         with ThreadPoolExecutor(workers) as pool:
             futures = [pool.submit(self.page_stage, stage, page_id, force) for page_id in page_ids]
             try:
                 for future in futures:
-                    future.result()
+                    counts[future.result()] += 1
             except BaseException:
                 for future in futures:
                     future.cancel()
                 raise
+        return counts
 
-    def page_stage(self, stage, page_id, force=False):
+    def page_stage(self, stage, page_id, force=False) -> str:
+        """Run one page through a stage; returns 'saved' or 'cached'."""
+        started = time.monotonic()
         previous = PREVIOUS[stage]
         page = copy.deepcopy(self.store.required(page_id, previous))
         inputs = {"artifacts": {str(self.store.path(page_id, previous)): self.store.hash(self.store.path(page_id, previous))}}
@@ -246,7 +267,7 @@ class Pipeline:
         # A result saved after an unusable model reply is asked again in every new run.
         if saved and not saved.get("model_failures", {}).get(stage):
             print(f"  {page_id}: cached", flush=True)
-            return
+            return "cached"
         page.pop("_meta", None)
         method = getattr(self, f"stage_{stage}")
         page = method(page)
@@ -258,7 +279,8 @@ class Pipeline:
         if failures:
             page["model_failures"] = failures
         self.store.save(path, page, fingerprint, stage, inputs)
-        print(f"  {page_id}: saved ({len(page['regions'])} regions)", flush=True)
+        print(f"  {page_id}: saved ({len(page['regions'])} regions) in {duration(time.monotonic() - started)}", flush=True)
+        return "saved"
 
     def _region(self, detection, page, number):
         box = checked_box(detection["bbox"], page["width"], page["height"])
@@ -595,12 +617,16 @@ class Pipeline:
         chunks = []
         for start in range(0, len(pages), size):
             chunk = [{"page_id": p["page_id"], "regions": [{"region_id": r["region_id"], "original_text": r["original_text"], "uncertainty": r["uncertainty"]} for r in p["regions"] if r.get("status") != "preserved"]} for p in pages[start:start + size]]
+            asked = time.monotonic()
+            label = f"  {chunk[0]['page_id']}-{chunk[-1]['page_id']}"
             try:
                 reply = self.vlm.ask("context", {"pages": chunk, "previous_context": context})
             except VLMResponseError as error:
                 # These pages add nothing to the summary or glossary; the chapter goes on.
                 chunks.append({"failed": str(error), "pages": [p["page_id"] for p in chunk]})
+                print(f"{label}: unusable reply after {duration(time.monotonic() - asked)}", flush=True)
                 continue
+            print(f"{label}: context updated in {duration(time.monotonic() - asked)}", flush=True)
             # Bound future prompts; full chunk outputs remain in the artifact.
             chunks.append(copy.deepcopy(reply))
             context = _merge_context(context, reply)
