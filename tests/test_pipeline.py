@@ -4,6 +4,8 @@ import copy
 import io
 import json
 from pathlib import Path
+import sys
+import threading
 from unittest.mock import patch
 import zipfile
 
@@ -17,7 +19,7 @@ from manga_pipeline.demo import DemoVLM, create_demo
 from manga_pipeline.geometry import associate, normalize
 from manga_pipeline.pipeline import Pipeline
 from manga_pipeline.vlm import VLMError, VLMResponseError
-from manga_pipeline.storage import file_hash, write_json
+from manga_pipeline.storage import Store, file_hash, write_json
 
 
 class ScriptedVLM:
@@ -430,6 +432,42 @@ def test_cached_rerun_hashes_each_file_at_most_once(tmp_path):
     with patch("manga_pipeline.storage.file_hash", side_effect=recording_hash):
         Pipeline(load_config(config_path)).run()
     assert hashed and len(hashed) == len(set(hashed))
+
+
+def test_store_memo_survives_concurrent_saves_and_verification(tmp_path):
+    # page_stages verifies and saves artifacts from up to server.max_num_seqs threads at once.
+    store = Store({"mode": "real", "input": str(tmp_path), "output": str(tmp_path / "out")})
+    empty = {"artifacts": {}}
+    prepared = []
+    for number in range(32):
+        path = store.path(f"p{number:04}", "prepare")
+        store.save(path, {"regions": []}, store.fingerprint("prepare", empty), "prepare", empty)
+        prepared.append(path)
+    errors = []
+
+    def worker(offset):
+        try:
+            for _ in range(3):
+                for number in range(offset, len(prepared), 8):  # each page has one writer, as in page_stages
+                    store.required_path(prepared[(number * 5) % len(prepared)])
+                    inputs = {"artifacts": {str(prepared[number]): store.hash(prepared[number])}}
+                    store.save(store.path(f"p{number:04}", "detect"), {"regions": []},
+                               store.fingerprint("detect", inputs), "detect", inputs)
+                    store.required(f"p{number:04}", "detect")
+        except Exception as error:  # noqa: BLE001 - any failure in a worker fails the test
+            errors.append(repr(error))
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads as often as possible to expose races
+    try:
+        threads = [threading.Thread(target=worker, args=(offset,)) for offset in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == []
 
 
 def test_new_run_rechecks_prerequisites_edited_since_the_previous_run(tmp_path):

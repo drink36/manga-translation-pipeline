@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from functools import cache
 from pathlib import Path
 
@@ -83,6 +84,9 @@ class Store:
         # depends on, is saved, and everything is re-verified at the start of each run.
         self._hashes: dict[tuple[int, ...], str] = {}
         self._verified: dict[Path, tuple[tuple[int, ...], frozenset[Path]]] = {}
+        # Pages run in worker threads (Pipeline.page_stages). Verifying an artifact and
+        # saving one (write, then forget what depended on it) must not interleave.
+        self._lock = threading.RLock()
 
     def hash(self, path: Path) -> str:
         """SHA-256 of a file, computed once while the file is unchanged on disk."""
@@ -92,10 +96,12 @@ class Store:
         return self._hashes[key]
 
     def forget_verified(self) -> None:
-        self._verified.clear()
+        with self._lock:
+            self._verified.clear()
 
     def _forget(self, path: Path) -> None:
-        self._verified = {key: memo for key, memo in self._verified.items() if key != path and path not in memo[1]}
+        with self._lock:
+            self._verified = {key: memo for key, memo in self._verified.items() if key != path and path not in memo[1]}
 
     def path(self, page_id: str, stage: str) -> Path:
         return self.root / "pages" / page_id / f"{stage}.json"
@@ -164,8 +170,9 @@ class Store:
                     collect(item)
         collect(value)
         value["_meta"] = {"fingerprint": fingerprint, "stage": stage, "mode": self.config.get("mode", "real"), "inputs": inputs, "files": {p: self.hash(Path(p)) for p in sorted(refs)}}
-        write_json(path, value)
-        self._forget(Path(path))
+        with self._lock:
+            write_json(path, value)
+            self._forget(Path(path))
         return value
 
     def required(self, page_id: str, stage: str):
@@ -173,7 +180,10 @@ class Store:
         return self.required_path(path)
 
     def required_path(self, path: Path, visited=None):
-        path = Path(path)
+        with self._lock:
+            return self._required_path(Path(path), visited)
+
+    def _required_path(self, path: Path, visited=None):
         visited = set() if visited is None else visited
         if path in visited:
             raise ValueError(f"Cyclic artifact dependency at {path}")
@@ -193,7 +203,7 @@ class Store:
                 dep = Path(dep)
                 if not dep.is_file() or self.hash(dep) != expected:
                     raise ValueError(f"Stale prerequisite {path}; rerun stage '{stage}'")
-                self.required_path(dep, visited)
+                self._required_path(dep, visited)
                 dependencies |= {dep, *self._verified[dep][1]}
         if self.cached(path, self.fingerprint(stage, inputs)) is None:
             raise ValueError(f"Config, code or source changed; rerun stage '{stage}' (or run --stage all)")
