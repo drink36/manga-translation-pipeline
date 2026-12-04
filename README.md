@@ -7,7 +7,7 @@ takes it with `--config`:
 
 | Machine | Config | Qwen server | How to run |
 |---|---|---|---|
-| OSC Ascend, A100 40 GB (Linux) | `configs/ascend.yaml` (Japanese), `configs/ascend-en.yaml` (English) | vLLM, `Qwen3.8-27B` (4-bit AWQ) | Slurm or two terminals: [Run on Ascend](#run-on-ascend) |
+| Linux, one 40 GB GPU (run on an A100) | `configs/linux.yaml` (Japanese), `configs/linux-en.yaml` (English) | vLLM, `Qwen3.8-27B` (4-bit AWQ) | One script or two terminals: [Run on Linux](#run-on-linux) |
 | RTX 5070 12 GB (Windows) | `configs/windows.yaml` (Japanese), `configs/windows-en.yaml` (English) | llama.cpp, `Qwen3.5-9B` (4-bit GGUF) | Two terminals: [Run on Windows](#run-on-windows-rtx-5070) |
 
 `configs/pipeline.yaml` is the shared base that both extend. It holds everything that
@@ -17,10 +17,9 @@ and in a machine config when only that machine should.
 
 This folder contains executable orchestration and model adapters, not downloaded
 weights. The CPU demo and automated tests run without model inference. One English
-chapter has been run end to end on the RTX 5070. On the A100, a 98-page English
-chapter has run through `reconcile` with `configs/ascend-en.yaml`; `context` and the
-later stages have not completed there yet. OCR and translation quality and memory
-peaks have not been measured on your manga.
+chapter has been run end to end on the RTX 5070, and several of about 95 pages each on
+a 40 GB A100 with `configs/linux-en.yaml`. Translation quality has only been checked by
+reading samples, and memory peaks have not been measured.
 
 ## How the pipeline works
 
@@ -49,8 +48,9 @@ The other models run where the config puts them:
 
 | Config | Qwen | Layout (Koharu) | OCR | LaMa |
 |---|---|---|---|---|
-| `ascend.yaml` | `Qwen3.8-27B`, 4-bit, vLLM | CPU | CPU | not set up |
-| `ascend-en.yaml` | same | GPU | GPU | GPU |
+| `linux.yaml` | `Qwen3.8-27B`, 4-bit, vLLM | CPU | CPU | not set up |
+| `linux-en.yaml` | same | GPU | GPU | GPU |
+| `linux-en-35b.yaml` | `Qwen3.6-35B-A3B`, 4-bit, vLLM | GPU | GPU | GPU |
 | `windows.yaml` | `Qwen3.5-9B`, 4-bit, llama.cpp | CPU | CPU | not set up |
 | `windows-en.yaml` | same | CPU | GPU | CPU |
 
@@ -111,7 +111,7 @@ uv pip install -p .venv -e '.[test]'
 1. Put naturally numbered PNG/JPEG/WebP pages in `input/`, or change `input` to an
    image/CBZ/ZIP path. A folder is read at its top level, in natural filename order.
    Hidden files and macOS metadata (`__MACOSX/`, `._*`) are skipped.
-2. Edit your machine's config (`configs/ascend.yaml` or `configs/windows.yaml`) for
+2. Edit your machine's config (`configs/linux.yaml` or `configs/windows.yaml`) for
    the Qwen model, server and font. Edit `configs/pipeline.yaml` for settings both
    machines share: input/output, language, reading direction, OCR readers, and retry
    budgets. A machine config can override any of them. Paths are relative to the
@@ -122,9 +122,9 @@ uv pip install -p .venv -e '.[test]'
 4. Keep `render_uncertain: false` to preserve original pixels for unresolved text.
 
 ```bash
-.venv/bin/python -m manga_pipeline plan --config configs/ascend.yaml
-.venv/bin/python -m manga_pipeline doctor --config configs/ascend.yaml
-.venv/bin/python -m manga_pipeline serve --config configs/ascend.yaml --print-command
+.venv/bin/python -m manga_pipeline plan --config configs/linux.yaml
+.venv/bin/python -m manga_pipeline doctor --config configs/linux.yaml
+.venv/bin/python -m manga_pipeline serve --config configs/linux.yaml --print-command
 ```
 
 These three inspection commands do not load/download models or contact a server.
@@ -201,11 +201,11 @@ PaddleOCR's oneDNN CPU acceleration, which crashes in PaddlePaddle 3.3.
 
 ## Install model environments when ready
 
-For the A100 (Linux) with vLLM; on Windows, follow the previous section instead.
+For Linux with vLLM; on Windows, follow the previous section instead.
 Use Python 3.11 or 3.12 for the model environments. Keep the serving engine
 separate from the local OCR dependencies. The existing CPU test `.venv` does not
 contain the model packages. These commands install packages, not an evaluated
-CUDA stack; use the CUDA/PyTorch build appropriate for your allocation.
+CUDA stack; use the CUDA/PyTorch build that matches your GPU driver.
 
 ```bash
 uv venv --python 3.12 .venv-models
@@ -219,52 +219,58 @@ The adapters target `rfdetr==1.7.0`, `transformers==5.16.0`, and
 `manga-ocr==0.1.16`. Installing/running these optional packages was not part of
 the CPU checks. Record resolved versions with `uv pip freeze -p <env>` for a real run.
 
-## Run on Ascend
+## Run on Linux
 
-`configs/ascend.yaml` serves `Qwen3.8-27B` (4-bit AWQ) through vLLM on one A100 and
-uses the CPU for layout/OCR. This allows the Qwen server to remain loaded across
-audit, reconciliation, translation, and QA. **40 GB is device memory; `--mem=64G`
-is host RAM.**
+`configs/linux.yaml` (Japanese) and `configs/linux-en.yaml` (English) serve
+`Qwen3.8-27B` (4-bit AWQ) through vLLM on one 40 GB GPU, and the server stays loaded
+for the whole run. `configs/linux-en.yaml` also runs layout, OCR and LaMa on the GPU,
+which needs CUDA builds of torch and paddlepaddle in `.venv-models`; the comment at the
+top of that file explains how they were installed side by side.
 
-The launcher uses `configs/ascend.yaml` unless `MANGA_CONFIG` is set. It requests
-Ascend's `nextgen` partition, one GPU, and starts/stops its own Qwen server. It uses
-your script-first sbatch convention and environment stage selection. Replace
-`YOUR_PROJECT` with your Slurm allocation:
-
-```bash
-cd /users/PAS2119/drink36/manga-translation-pipeline
-MANGA_STAGE=all sbatch scripts/ascend.sh --account=YOUR_PROJECT
-```
-
-For a different configuration:
+`scripts/run.sh` starts the server, waits until it answers, runs the pipeline and stops
+the server again. Put each chapter's pages in its own folder under `input/`, then, from
+this folder:
 
 ```bash
-MANGA_STAGE=all MANGA_CONFIG=configs/quality.yaml \
-  sbatch scripts/ascend.sh --account=YOUR_PROJECT
+MANGA_CONFIG=configs/linux-en.yaml MANGA_CHAPTER=ch01 bash scripts/run.sh
 ```
 
-`quality.yaml` and the two `paddle-vl16-*.yaml` variants extend `ascend.yaml`. To use
+- Results go to `output/ch01/`. Without `MANGA_CHAPTER` the config's own `input` and
+  `output` are used.
+- `MANGA_STAGE` runs a single stage (default `all`); `MANGA_START_SERVER=0` uses a
+  server that is already running.
+- The script uses `.venv-models` and `.venv-vllm` in this folder. Point
+  `MANGA_PYTHON` and `MANGA_SERVER_PYTHON` at other interpreters, or link those two
+  names to environments kept elsewhere (both are git-ignored).
+
+On a batch scheduler such as Slurm, submit the same script with your own resource
+options. Several chapters can run as separate jobs at the same time; each job's server
+gets its own port.
+
+```bash
+MANGA_CONFIG=configs/linux-en.yaml MANGA_CHAPTER=ch01 \
+  sbatch --gpus=1 --cpus-per-task=8 --mem=64G --time=1:00:00 scripts/run.sh
+```
+
+A 95-page English chapter took about 45 minutes on an A100, about 6 of them loading the
+server. `configs/linux-en-35b.yaml` uses Qwen3.6-35B-A3B instead: on the same chapter it
+took about 32 minutes, but left more text undrawn and flagged more translations for review.
+
+`quality.yaml` and the two `paddle-vl16-*.yaml` variants extend `linux.yaml`. To use
 one on Windows, change its `extends:` line to `windows.yaml`.
 
-**No job has been submitted.** The script never submits additional jobs. Account,
-environment installations, model availability, and server startup must be ready
-before a real launch. The default 16K context, one request at a time, two images per
-request, and 0.85 GPU memory fraction are starting settings, not measured optima.
-Reduce image pixels/context if needed after measuring. Local readers stay loaded
-within the OCR stage; if you move them to CUDA, budget their combined peak memory
-alongside Qwen or run the relevant stages with the server stopped.
+The 16K context, two images per request and 0.85 GPU memory fraction are starting
+settings, not measured optima. Readers moved to the GPU share its memory with Qwen;
+lower `server.gpu_memory_utilization` if they run out.
 
-To use an existing local endpoint, set `MANGA_START_SERVER=0`. You may override
-`MANGA_PYTHON` and `MANGA_SERVER_PYTHON` with absolute interpreter paths.
-
-An explicit run inside an allocated compute node can also use two terminals:
+Two terminals work as well:
 
 ```bash
-# Terminal 1: starts model serving and may download uncached weights.
-.venv-vllm/bin/python -m manga_pipeline serve --config configs/ascend.yaml
+# Terminal 1: model server; may download uncached weights.
+.venv-vllm/bin/python -m manga_pipeline serve --config configs/linux-en.yaml
 
-# Terminal 2: runs the chapter; may download missing detector/OCR weights.
-.venv-models/bin/python -m manga_pipeline run --config configs/ascend.yaml --stage all
+# Terminal 2: once the server is ready; may download missing detector/OCR weights.
+.venv-models/bin/python -m manga_pipeline run --config configs/linux-en.yaml --chapter ch01
 ```
 
 ## Stages and resume

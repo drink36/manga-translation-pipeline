@@ -677,6 +677,29 @@ def test_a_page_flagged_for_an_unusable_reply_is_asked_again_on_the_next_run(tmp
         Pipeline(load_config(config_path)).run()
 
 
+def test_names_given_in_the_config_are_used_and_win_over_the_model(tmp_path):
+    # The model can only guess the characters behind a romanized name. Names the user
+    # supplies start the glossary, are shown to the model, and are never replaced by it.
+    config_path = create_demo(tmp_path / "demo")
+    Pipeline(load_config(config_path)).run()
+    cfg = _edit_demo_config(config_path, lambda value: value.setdefault("context", {}).update(
+        pages_per_chunk=1, names={"TOUMA": "燈馬", "MIZUHARA": "水原"}))
+    pipeline = Pipeline(cfg)
+    replies = iter([
+        {"summary": "first", "characters": [],
+         "glossary": [{"source": "Touma", "target": "東馬", "status": "confirmed", "evidence": ["p0001_r0001"]}]},
+        {"summary": "second", "characters": [],
+         "glossary": [{"source": "KOBA", "target": "古場", "status": "tentative", "evidence": []}]},
+    ])
+    pipeline._vlm = ScriptedVLM(lambda *_: next(replies))
+    pipeline.context(force=True)
+    glossary = {entry["source"]: entry["target"] for entry in pipeline.read_context()["glossary"]}
+    assert glossary == {"TOUMA": "燈馬", "MIZUHARA": "水原", "KOBA": "古場"}
+    shown = pipeline._vlm.calls[0][1]["previous_context"]["glossary"]
+    assert [(entry["source"], entry["target"], entry["status"]) for entry in shown] == [
+        ("TOUMA", "燈馬", "confirmed"), ("MIZUHARA", "水原", "confirmed")]
+
+
 def test_a_dead_server_still_stops_the_run(subject):
     # Flagging every page because the server went away would save useless results.
     pipeline, page = subject

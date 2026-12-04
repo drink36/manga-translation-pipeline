@@ -67,7 +67,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "doctor", "run", "serve"):
         p = commands.add_parser(name)
-        p.add_argument("--config", required=True, help="Machine config, e.g. configs/ascend.yaml or configs/windows.yaml")
+        p.add_argument("--config", required=True, help="Machine config, e.g. configs/linux.yaml or configs/windows.yaml")
         p.add_argument("--chapter", help="Folder name under the config's input; results go to a folder of the same name (default: $MANGA_CHAPTER)")
         p.add_argument("--port", type=int, help="Port of this run's Qwen server (default: $MANGA_PORT, else the config's)")
         if name == "run":
@@ -89,7 +89,7 @@ def main(argv=None):
         cfg = load_run_config(args.config, args.chapter, args.port)
         if not cfg.get("vlm", {}).get("model"):
             raise ValueError(f"{args.config} sets no vlm.model. configs/pipeline.yaml is the shared base; "
-                             "use a machine config such as configs/ascend.yaml or configs/windows.yaml.")
+                             "use a machine config such as configs/linux.yaml or configs/windows.yaml.")
         if args.command == "plan":
             print(json.dumps({"input": cfg["input"], "output": cfg["output"], "mode": cfg.get("mode", "real"), "stages": list(STAGES), "detector": cfg.get("detector"), "ocr_routes": cfg.get("ocr", {}).get("routes"), "ocr_readers": cfg.get("ocr", {}).get("readers"), "vlm": cfg.get("vlm"), "audit": cfg.get("audit"), "retries": cfg.get("retries"), "server_command": shlex.join(server_command(cfg))}, indent=2, ensure_ascii=False))
             return 0

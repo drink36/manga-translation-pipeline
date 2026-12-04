@@ -1,2 +1,2 @@
-# The Slurm launcher runs on Linux; Windows line endings would break it.
+# Shell scripts run on Linux; Windows line endings would break them.
 *.sh text eol=lf

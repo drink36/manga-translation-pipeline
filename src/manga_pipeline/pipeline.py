@@ -591,7 +591,15 @@ class Pipeline:
         size = self.cfg.get("context", {}).get("pages_per_chunk", 3)
         if not isinstance(size, int) or not 1 <= size <= 20:
             raise ValueError("context.pages_per_chunk must be 1..20")
-        context = {"summary": "", "glossary": [], "characters": []}
+        names = self.cfg.get("context", {}).get("names") or {}
+        if not isinstance(names, dict) or not all(isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip() for k, v in names.items()):
+            raise ValueError("context.names must map each source name to its translation")
+        # Names the user supplies start the glossary: the model sees them from the first
+        # chunk, and the first accepted rendering is the one that stays. The evidence marker
+        # lets the reply checker accept them as confirmed without a page citation.
+        context = {"summary": "", "characters": [], "glossary": [
+            {"source": source, "target": target, "status": "confirmed", "evidence": ["user_supplied"]}
+            for source, target in names.items()]}
         chunks = []
         for start in range(0, len(pages), size):
             chunk = [{"page_id": p["page_id"], "regions": [{"region_id": r["region_id"], "original_text": r["original_text"], "uncertainty": r["uncertainty"]} for r in p["regions"] if r.get("status") != "preserved"]} for p in pages[start:start + size]]

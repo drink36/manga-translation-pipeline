@@ -206,7 +206,7 @@ review requirement. Set `review.overrides_path` in `configs/pipeline.yaml`,
 then rerun from the project directory with your machine config:
 
 ```bash
-manga-pipeline run --config configs/ascend.yaml --stage all
+manga-pipeline run --config configs/linux.yaml --stage all
 ```
 
 Changing the overrides changes affected artifact provenance. A full resumable

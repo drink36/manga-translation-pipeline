@@ -1,6 +1,6 @@
 # Shared base for every machine: public manga crop checkpoint + independent MangaOCR + Qwen.
 # Not run directly. Each machine has a config that extends this file and adds its Qwen
-# model, server and font: configs/ascend.yaml (A100) or configs/windows.yaml (RTX 5070).
+# model, server and font: configs/linux.yaml (vLLM, 40 GB GPU) or configs/windows.yaml (llama.cpp, RTX 5070).
 # Paths below resolve relative to THIS file. Use Python 3.11/3.12 for model extras.
 mode: real
 input: ../input

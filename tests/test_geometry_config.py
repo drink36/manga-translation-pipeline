@@ -56,18 +56,18 @@ def test_server_backends(tmp_path):
 def test_every_machine_config_names_a_model_and_a_server():
     # pipeline.yaml is the shared base; each machine config must complete it.
     machines = sorted(p for p in CONFIGS.glob("*.yaml") if p.name != "pipeline.yaml")
-    assert {"ascend.yaml", "windows.yaml", "windows-en.yaml"} <= {p.name for p in machines}
+    assert {"linux.yaml", "linux-en.yaml", "windows.yaml", "windows-en.yaml"} <= {p.name for p in machines}
     for path in machines:
         cfg = load_config(path)
         assert cfg["vlm"]["model"] and cfg["render"]["font_path"], path.name
         assert cfg["vlm"]["model"] in server_command(cfg), path.name
-    assert load_config(CONFIGS / "ascend.yaml")["server"]["backend"] == "vllm"
+    assert load_config(CONFIGS / "linux.yaml")["server"]["backend"] == "vllm"
     assert load_config(CONFIGS / "windows.yaml")["server"]["backend"] == "llama.cpp"
 
 
 def test_shared_base_is_rejected_with_a_pointer_to_machine_configs(capsys):
     assert main(["plan", "--config", str(CONFIGS / "pipeline.yaml")]) == 1
-    assert "configs/ascend.yaml" in capsys.readouterr().err
+    assert "configs/linux.yaml" in capsys.readouterr().err
 
 
 def test_renderer_code_change_keeps_translation_fingerprint(tmp_path, monkeypatch):

@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=debug_bash
-#SBATCH --cluster=ascend
-#SBATCH --partition=nextgen,debug-nextgen
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=64G
-#SBATCH --time=02:00:00
-#SBATCH --output=manga-%j.log
-
-# Explicit submission only. Script-first invocation works with the user's wrapper.
-# MANGA_STAGE=all sbatch scripts/ascend.sh --account=YOUR_PROJECT
+# Translate a chapter on a Linux GPU machine: start the Qwen server, wait until it is ready,
+# run the pipeline, stop the server. From the repository folder:
+#   MANGA_CONFIG=configs/linux-en.yaml MANGA_CHAPTER=ch01 bash scripts/run.sh
+# MANGA_CHAPTER=name reads input/name/ and writes output/name/; without it the config's own
+# input and output are used. MANGA_STAGE runs one stage (default: all). The environments
+# default to .venv-models and .venv-vllm in this folder (see MANGA_PYTHON below).
+# On a batch scheduler, submit it with your own resource options, for example
+#   sbatch --gpus=1 --cpus-per-task=8 --mem=64G --time=1:00:00 scripts/run.sh
 set -euo pipefail
 # Slurm runs a copy of this script from its spool dir, so under sbatch the repo is the submit dir.
 MANGA_ROOT="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$MANGA_ROOT"
-MANGA_CONFIG="${MANGA_CONFIG:-configs/ascend.yaml}"
+MANGA_CONFIG="${MANGA_CONFIG:-configs/linux.yaml}"
 MANGA_STAGE="${MANGA_STAGE:-all}"
-# MANGA_CHAPTER=name reads input/name and writes output/name, so several chapters can run
-# at once. Two jobs can share a node, so each job's Qwen server gets its own port.
+# Several chapters can run at once as separate batch jobs; two of them can share a node,
+# so each job's Qwen server gets its own port.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
   export MANGA_PORT="${MANGA_PORT:-$((20000 + SLURM_JOB_ID % 20000))}"
 fi

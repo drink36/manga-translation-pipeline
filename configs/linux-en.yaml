@@ -1,8 +1,8 @@
-# English pages on Ascend. English settings follow configs/windows-en.yaml. Everything
-# runs on the A100 beside Qwen: Koharu layout on CUDA torch, PaddleOCR on paddlepaddle-gpu.
+# English pages on Linux. English settings follow configs/windows-en.yaml. Everything
+# runs on the GPU beside Qwen: Koharu layout on CUDA torch, PaddleOCR on paddlepaddle-gpu.
 # paddlepaddle-gpu 3.3.1 pins older NVIDIA libraries than torch 2.14.1+cu130, so it is
 # installed with --no-deps and uses torch's copies. To fall back, set the three `gpu` to `cpu`.
-extends: ascend.yaml
+extends: linux.yaml
 output: ../output/chapter-en
 source_language: en
 reading_direction: rtl   # English-translated manga; use ltr for Western comics
@@ -26,6 +26,16 @@ context:
   # The one Qwen stage that runs a single request at a time. 3 pages per chunk meant 33
   # requests (about 4.5 min) on a 98-page chapter; 10 is not measured yet.
   pages_per_chunk: 10
+  # Character names for this series, as spelled in the English pages. Qwen can only guess
+  # the characters behind a romanized name; these always win. Remove or replace them when
+  # translating a different series.
+  names:
+    TOUMA: 燈馬
+    SOU: 想
+    TOUMA SOU: 燈馬想
+    MIZUHARA: 水原
+    KANA: 可奈
+    MIZUHARA KANA: 水原可奈
 
 ocr:
   readers:

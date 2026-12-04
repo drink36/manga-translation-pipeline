@@ -10,7 +10,7 @@ python -m pytest -q
 Also completed:
 
 - `python -m compileall -q src`
-- `bash -n scripts/ascend.sh`
+- `bash -n scripts/run.sh`
 - Configuration planning and local dependency inspection.
 - Two-page synthetic end-to-end run, followed by a fully cached rerun.
 - Visual inspection of the rendered Traditional Chinese demo page.
